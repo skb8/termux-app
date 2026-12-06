@@ -10,7 +10,6 @@ import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.media.AudioAttributes;
 import android.media.SoundPool;
-import android.text.TextUtils;
 
 
 import androidx.annotation.NonNull;
@@ -121,16 +120,7 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
 
     @Override
     public void onTitleChanged(@NonNull TerminalSession updatedSession) {
-        if (!mActivity.isVisible()) return;
-
-        if (updatedSession != mActivity.getCurrentSession()) {
-            // Only show toast for other sessions than the current one, since the user
-            // probably consciously caused the title change to change in the current session
-            // and don't want an annoying toast for that.
-            mActivity.showToast(toToastTitle(updatedSession), true);
-        }
-
-        termuxSessionListNotifyUpdated();
+        if (mActivity.isVisible()) termuxSessionListNotifyUpdated();
     }
 
     @Override
@@ -161,26 +151,22 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
                 Logger.logVerbose(LOG_TAG, "The \"" + finishedSession.mSessionName + "\" session will be force finished automatically since result in pending.");
         }
 
-        if (mActivity.isVisible() && finishedSession != mActivity.getCurrentSession()) {
-            // Show toast for non-current sessions that exit.
-            // Verify that session was not removed before we got told about it finishing:
-            if (index >= 0)
-                mActivity.showToast(toToastTitle(finishedSession) + " - exited", true);
-        }
-
         if (mActivity.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK)) {
             // On Android TV devices we need to use older behaviour because we may
             // not be able to have multiple launcher icons.
             if (service.getTermuxSessionsSize() > 1 || isPluginExecutionCommandWithPendingResult) {
                 removeFinishedSession(finishedSession);
+                return;
             }
         } else {
             // Once we have a separate launcher icon for the failsafe session, it
             // should be safe to auto-close session on exit code '0' or '130'.
             if (finishedSession.getExitStatus() == 0 || finishedSession.getExitStatus() == 130 || isPluginExecutionCommandWithPendingResult) {
                 removeFinishedSession(finishedSession);
+                return;
             }
         }
+        termuxSessionListNotifyUpdated();
     }
 
     @Override
@@ -297,24 +283,8 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
     public void setCurrentSession(TerminalSession session) {
         if (!mActivity.selectTerminalTab(session)) return;
 
-        if (mActivity.getTerminalView().attachSession(session)) {
-            // notify about switched session if not already displaying the session
-            notifyOfSessionChange();
-        }
-
-        // We call the following even when the session is already being displayed since config may
-        // be stale, like current session not selected or scrolled to.
-        checkAndScrollToSession(session);
+        mActivity.getTerminalView().attachSession(session);
         updateBackgroundColor();
-    }
-
-    void notifyOfSessionChange() {
-        if (!mActivity.isVisible()) return;
-
-        if (!mActivity.getProperties().areTerminalSessionChangeToastsDisabled()) {
-            TerminalSession session = mActivity.getCurrentSession();
-            mActivity.showToast(toToastTitle(session), false);
-        }
     }
 
     public void switchToSession(boolean forward) {
@@ -407,54 +377,6 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
     public void termuxSessionListNotifyUpdated() {
         mActivity.termuxSessionListNotifyUpdated();
     }
-
-    public void checkAndScrollToSession(TerminalSession session) {
-        if (!mActivity.isVisible()) return;
-        TermuxService service = mActivity.getTermuxService();
-        if (service == null) return;
-
-        TermuxTab selected = mActivity.getCurrentTab();
-        if (selected == null || selected.terminal != session) return;
-        final androidx.recyclerview.widget.RecyclerView sessionTabsRecyclerView = mActivity.findViewById(R.id.session_tabs_recycler_view);
-        if (sessionTabsRecyclerView == null) return;
-
-        // RecyclerView does not have setItemChecked, adapter handles background colors
-        // Delay is necessary otherwise sometimes scroll to newly added session does not happen
-        sessionTabsRecyclerView.post(() -> {
-            int position = mActivity.getWindowTabs().indexOf(selected);
-            if (position >= 0 && mActivity.getCurrentTab() == selected) {
-                sessionTabsRecyclerView.smoothScrollToPosition(position);
-            }
-        });
-    }
-
-
-    String toToastTitle(TerminalSession session) {
-        TermuxService service = mActivity.getTermuxService();
-        if (service == null) return null;
-
-        int indexOfSession = -1;
-        List<TermuxTab> tabs = mActivity.getWindowTabs();
-        for (int i = 0; i < tabs.size(); i++) {
-            if (tabs.get(i).terminal == session) {
-                indexOfSession = i;
-                break;
-            }
-        }
-        if (indexOfSession < 0) return null;
-        StringBuilder toastTitle = new StringBuilder("[" + (indexOfSession + 1) + "]");
-        if (!TextUtils.isEmpty(session.mSessionName)) {
-            toastTitle.append(" ").append(session.mSessionName);
-        }
-        String title = session.getTitle();
-        if (!TextUtils.isEmpty(title)) {
-            // Space to "[${NR}] or newline after session name:
-            toastTitle.append(session.mSessionName == null ? " " : "\n");
-            toastTitle.append(title);
-        }
-        return toastTitle.toString();
-    }
-
 
     public void checkForFontAndColors() {
         try {

@@ -70,6 +70,7 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.drawerlayout.widget.DrawerLayout;
+import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 import androidx.viewpager.widget.ViewPager;
 
@@ -538,6 +539,8 @@ public class TermuxActivity extends AppCompatActivity implements ServiceConnecti
     private void setTermuxSessionsListView() {
         RecyclerView tabs = findViewById(R.id.session_tabs_recycler_view);
         mTermuxSessionListViewController = new TermuxSessionsTabsAdapter(this);
+        // Keep the touched tab in place when a terminal updates its title.
+        tabs.setItemAnimator(null);
         tabs.setAdapter(mTermuxSessionListViewController);
 
         View add = findViewById(R.id.tab_add_button);
@@ -628,7 +631,20 @@ public class TermuxActivity extends AppCompatActivity implements ServiceConnecti
         findViewById(R.id.bottom_toolbar).setVisibility(terminal && mPreferences.shouldShowTerminalToolbar() ? View.VISIBLE : View.GONE);
         if (terminal && mIsVisible && !isTerminalToolbarTextInputViewSelected()) mTerminalView.requestFocus();
         updateWaylandPanel();
-        if (mTermuxSessionListViewController != null) mTermuxSessionListViewController.notifyDataSetChanged();
+        if (mTermuxSessionListViewController != null) {
+            List<TermuxTab> tabs = getWindowTabs();
+            mTermuxSessionListViewController.setTabs(tabs);
+            revealSelectedTab(tabs.indexOf(mCurrentTab));
+        }
+    }
+
+    private void revealSelectedTab(int position) {
+        if (position < 0 || !mIsVisible) return;
+        RecyclerView tabs = findViewById(R.id.session_tabs_recycler_view);
+        LinearLayoutManager layout = (LinearLayoutManager) tabs.getLayoutManager();
+        if (position < layout.findFirstVisibleItemPosition() || position > layout.findLastVisibleItemPosition()) {
+            tabs.scrollToPosition(position);
+        }
     }
 
     public boolean isShowingWaylandDisplay() {
@@ -1074,8 +1090,8 @@ public class TermuxActivity extends AppCompatActivity implements ServiceConnecti
         if (mTermuxSessionListViewController == null || isFinishing()) return;
 
         List<TermuxTab> tabs = getWindowTabs();
-        mTermuxSessionListViewController.setTabs(tabs);
         if (mCurrentTab != null && tabs.contains(mCurrentTab)) {
+            mTermuxSessionListViewController.setTabs(tabs);
             updateWaylandPanel();
             return;
         }
@@ -1089,7 +1105,6 @@ public class TermuxActivity extends AppCompatActivity implements ServiceConnecti
             selectTab(tabs.get(tabs.size() - 1));
         } else {
             mCurrentTab = null;
-            mTerminalView.attachSession(null);
             updateTabContent();
             if (isDetachedWindow()) finishActivityIfNotFinishing();
         }
