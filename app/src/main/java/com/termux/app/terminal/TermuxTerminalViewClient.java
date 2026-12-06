@@ -566,6 +566,7 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
     }
 
     public void setSoftKeyboardState(boolean isStartup, boolean isReloadTermuxProperties) {
+        if (mActivity.isShowingWaylandDisplay()) return;
         boolean noShowKeyboard = false;
 
         // Requesting terminal view focus is necessary regardless of if soft keyboard is to be
@@ -648,7 +649,9 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
     private Runnable getShowSoftKeyboardRunnable() {
         if (mShowSoftKeyboardRunnable == null) {
             mShowSoftKeyboardRunnable = () -> {
-                KeyboardUtils.showSoftKeyboard(mActivity, mActivity.getTerminalView());
+                if (!mActivity.isShowingWaylandDisplay()) {
+                    KeyboardUtils.showSoftKeyboard(mActivity, mActivity.getTerminalView());
+                }
             };
         }
         return mShowSoftKeyboardRunnable;

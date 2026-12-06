@@ -20,8 +20,8 @@ import androidx.annotation.Nullable;
 
 import com.termux.R;
 import com.termux.app.event.SystemEventReceiver;
-import com.termux.app.terminal.TermuxTerminalSessionActivityClient;
 import com.termux.app.terminal.TermuxTerminalSessionServiceClient;
+import com.termux.app.wayland.WaylandDisplay;
 import com.termux.shared.termux.plugins.TermuxPluginUtils;
 import com.termux.shared.data.IntentUtils;
 import com.termux.shared.net.uri.UriUtils;
@@ -37,7 +37,6 @@ import com.termux.shared.termux.TermuxConstants.TERMUX_APP.TERMUX_SERVICE;
 import com.termux.shared.termux.settings.preferences.TermuxAppSharedPreferences;
 import com.termux.shared.termux.shell.TermuxShellManager;
 import com.termux.shared.termux.shell.command.runner.terminal.TermuxSession;
-import com.termux.shared.termux.terminal.TermuxTerminalSessionClientBase;
 import com.termux.shared.logger.Logger;
 import com.termux.shared.notification.NotificationUtils;
 import com.termux.shared.android.PermissionUtils;
@@ -45,12 +44,14 @@ import com.termux.shared.data.DataUtils;
 import com.termux.shared.shell.command.ExecutionCommand;
 import com.termux.shared.shell.command.ExecutionCommand.Runner;
 import com.termux.shared.shell.command.ExecutionCommand.ShellCreateMode;
-import com.termux.terminal.TerminalEmulator;
 import com.termux.terminal.TerminalSession;
 import com.termux.terminal.TerminalSessionClient;
 
+import java.io.File;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * A service holding a list of {@link TermuxSession} in {@link TermuxShellManager#mTermuxSessions} and background {@link AppShell}
@@ -77,11 +78,12 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     private final Handler mHandler = new Handler();
 
 
-    /** The full implementation of the {@link TerminalSessionClient} interface to be used by {@link TerminalSession}
-     * that holds activity references for activity related functions.
-     * Note that the service may often outlive the activity, so need to clear this reference.
-     */
-    private TermuxTerminalSessionActivityClient mTermuxTerminalSessionActivityClient;
+    static final String MAIN_WINDOW = "main";
+    private final Map<String, TermuxActivity> mWindows = new HashMap<>();
+    private final List<TermuxTab> mTabs = new ArrayList<>();
+    private WaylandDisplay mPreferredDisplay;
+    private int mNextWaylandNumber = 1;
+    private int mNextX11Number;
 
     /** The basic implementation of the {@link TerminalSessionClient} interface to be used by {@link TerminalSession}
      * that does not hold activity references and only a service reference.
@@ -116,6 +118,9 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         mProperties = TermuxAppSharedProperties.getProperties();
 
         mShellManager = TermuxShellManager.getShellManager();
+        for (TermuxSession session : mShellManager.mTermuxSessions) {
+            mTabs.add(new TermuxTab(session.getTerminalSession()));
+        }
 
         runStartForeground();
 
@@ -169,6 +174,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     public void onDestroy() {
         Logger.logVerbose(LOG_TAG, "onDestroy");
 
+        closeAllWaylandDisplays();
         TermuxShellUtils.clearTermuxTMPDIR(true);
 
         actionReleaseWakeLock(false);
@@ -192,12 +198,19 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     public boolean onUnbind(Intent intent) {
         Logger.logVerbose(LOG_TAG, "onUnbind");
 
-        // Since we cannot rely on {@link TermuxActivity.onDestroy()} to always complete,
-        // we unset clients here as well if it failed, so that we do not leave service and session
-        // clients with references to the activity.
-        if (mTermuxTerminalSessionActivityClient != null)
-            unsetTermuxTerminalSessionClient();
+        mWindows.clear();
+        for (TermuxTab tab : mTabs) updateTerminalClient(tab);
+        updateNotification();
         return false;
+    }
+
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        if (rootIntent != null && rootIntent.getComponent() != null &&
+            TermuxDetachedActivity.class.getName().equals(rootIntent.getComponent().getClassName())) {
+            returnWindowTabs(rootIntent.getStringExtra(TermuxDetachedActivity.EXTRA_WINDOW_ID));
+        }
+        super.onTaskRemoved(rootIntent);
     }
 
     /** Make service run in foreground mode. */
@@ -221,6 +234,10 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     /** Process action to stop service. */
     private void actionStopService() {
         mWantsToStop = true;
+        closeAllWaylandDisplays();
+        for (TermuxActivity activity : new ArrayList<>(mWindows.values())) {
+            activity.finishActivityIfNotFinishing();
+        }
         killAllTermuxExecutionCommands();
         requestStopService();
     }
@@ -563,16 +580,28 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
      */
     @Nullable
     public TermuxSession createTermuxSession(String executablePath, String[] arguments, String stdin,
-                                             String workingDirectory, boolean isFailSafe, String sessionName) {
+                                             String workingDirectory, boolean isFailSafe, String sessionName,
+                                             @Nullable HashMap<String, String> environment) {
         ExecutionCommand executionCommand = new ExecutionCommand(TermuxShellManager.getNextShellId(),
             executablePath, arguments, stdin, workingDirectory, Runner.TERMINAL_SESSION.getName(), isFailSafe);
         executionCommand.shellName = sessionName;
-        return createTermuxSession(executionCommand);
+        return createTermuxSession(executionCommand, environment);
+    }
+
+    public TermuxSession createTermuxSession(String executablePath, String[] arguments, String stdin,
+                                             String workingDirectory, boolean isFailSafe, String sessionName) {
+        return createTermuxSession(executablePath, arguments, stdin, workingDirectory, isFailSafe, sessionName, null);
     }
 
     /** Create a {@link TermuxSession}. */
     @Nullable
     public synchronized TermuxSession createTermuxSession(ExecutionCommand executionCommand) {
+        return createTermuxSession(executionCommand, null);
+    }
+
+    @Nullable
+    private synchronized TermuxSession createTermuxSession(ExecutionCommand executionCommand,
+                                                            @Nullable HashMap<String, String> environment) {
         if (executionCommand == null) return null;
 
         Logger.logDebug(LOG_TAG, "Creating \"" + executionCommand.getCommandIdAndLabelLogString() + "\" TermuxSession");
@@ -591,8 +620,8 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         // If the execution command was started for a plugin, only then will the stdout be set
         // Otherwise if command was manually started by the user like by adding a new terminal session,
         // then no need to set stdout
-        TermuxSession newTermuxSession = TermuxSession.execute(this, executionCommand, getTermuxTerminalSessionClient(),
-            this, new TermuxShellEnvironment(), null, executionCommand.isPluginExecutionCommand);
+        TermuxSession newTermuxSession = TermuxSession.execute(this, executionCommand, getWindowTerminalClient(MAIN_WINDOW),
+            this, new TermuxShellEnvironment(), environment, executionCommand.isPluginExecutionCommand);
         if (newTermuxSession == null) {
             Logger.logError(LOG_TAG, "Failed to execute new TermuxSession command for:\n" + executionCommand.getCommandIdAndLabelLogString());
             // If the execution command was started for a plugin, then process the error
@@ -606,16 +635,14 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         }
 
         mShellManager.mTermuxSessions.add(newTermuxSession);
+        mTabs.add(new TermuxTab(newTermuxSession.getTerminalSession()));
 
         // Remove the execution command from the pending plugin execution commands list since it has
         // now been processed
         if (executionCommand.isPluginExecutionCommand)
             mShellManager.mPendingPluginExecutionCommands.remove(executionCommand);
 
-        // Notify {@link TermuxSessionsTabsAdapter} that sessions list has been updated if
-        // activity in is foreground
-        if (mTermuxTerminalSessionActivityClient != null)
-            mTermuxTerminalSessionActivityClient.termuxSessionListNotifyUpdated();
+        notifyTabsChanged();
 
         updateNotification();
 
@@ -623,6 +650,20 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         TermuxActivity.updateTermuxActivityStyling(this, false);
 
         return newTermuxSession;
+    }
+
+    void requestTerminalTabClose(TermuxTab tab) {
+        tab.closeRequested = true;
+        tab.terminal.finishIfRunning();
+    }
+
+    public boolean isTerminalTabClosing(TerminalSession session) {
+        TermuxTab tab = findTab(session.mHandle);
+        return tab != null && tab.closeRequested;
+    }
+
+    public boolean hasTabs() {
+        return !mTabs.isEmpty();
     }
 
     /** Remove a TermuxSession. */
@@ -649,10 +690,9 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
             mShellManager.mTermuxSessions.remove(termuxSession);
 
-            // Notify {@link TermuxSessionsTabsAdapter} that sessions list has been updated if
-            // activity in is foreground
-            if (mTermuxTerminalSessionActivityClient != null)
-                mTermuxTerminalSessionActivityClient.termuxSessionListNotifyUpdated();
+            TermuxTab tab = findTab(termuxSession.getTerminalSession().mHandle);
+            mTabs.remove(tab);
+            notifyTabsChanged();
         }
 
         updateNotification();
@@ -684,11 +724,12 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     private void handleSessionAction(int sessionAction, TerminalSession newTerminalSession) {
         Logger.logDebug(LOG_TAG, "Processing sessionAction \"" + sessionAction + "\" for session \"" + newTerminalSession.mSessionName + "\"");
 
+        TermuxActivity mainWindow = mWindows.get(MAIN_WINDOW);
         switch (sessionAction) {
             case TERMUX_SERVICE.VALUE_EXTRA_SESSION_ACTION_SWITCH_TO_NEW_SESSION_AND_OPEN_ACTIVITY:
                 setCurrentStoredTerminalSession(newTerminalSession);
-                if (mTermuxTerminalSessionActivityClient != null)
-                    mTermuxTerminalSessionActivityClient.setCurrentSession(newTerminalSession);
+                if (mainWindow != null)
+                    mainWindow.getTermuxTerminalSessionClient().setCurrentSession(newTerminalSession);
                 startTermuxActivity();
                 break;
             case TERMUX_SERVICE.VALUE_EXTRA_SESSION_ACTION_KEEP_CURRENT_SESSION_AND_OPEN_ACTIVITY:
@@ -698,8 +739,8 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
                 break;
             case TERMUX_SERVICE.VALUE_EXTRA_SESSION_ACTION_SWITCH_TO_NEW_SESSION_AND_DONT_OPEN_ACTIVITY:
                 setCurrentStoredTerminalSession(newTerminalSession);
-                if (mTermuxTerminalSessionActivityClient != null)
-                    mTermuxTerminalSessionActivityClient.setCurrentSession(newTerminalSession);
+                if (mainWindow != null)
+                    mainWindow.getTermuxTerminalSessionClient().setCurrentSession(newTerminalSession);
                 break;
             case TERMUX_SERVICE.VALUE_EXTRA_SESSION_ACTION_KEEP_CURRENT_SESSION_AND_DONT_OPEN_ACTIVITY:
                 if (getTermuxSessionsSize() == 1)
@@ -731,53 +772,127 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
 
 
-    /** If {@link TermuxActivity} has not bound to the {@link TermuxService} yet or is destroyed, then
-     * interface functions requiring the activity should not be available to the terminal sessions,
-     * so we just return the {@link #mTermuxTerminalSessionServiceClient}. Once {@link TermuxActivity} bind
-     * callback is received, it should call {@link #setTermuxTerminalSessionClient} to set the
-     * {@link TermuxService#mTermuxTerminalSessionActivityClient} so that further terminal sessions are directly
-     * passed the {@link TermuxTerminalSessionActivityClient} object which fully implements the
-     * {@link TerminalSessionClient} interface.
-     *
-     * @return Returns the {@link TermuxTerminalSessionActivityClient} if {@link TermuxActivity} has bound with
-     * {@link TermuxService}, otherwise {@link TermuxTerminalSessionServiceClient}.
-     */
-    public synchronized TermuxTerminalSessionClientBase getTermuxTerminalSessionClient() {
-        if (mTermuxTerminalSessionActivityClient != null)
-            return mTermuxTerminalSessionActivityClient;
-        else
-            return mTermuxTerminalSessionServiceClient;
+    void registerWindow(String windowId, TermuxActivity activity) {
+        mWindows.put(windowId, activity);
+        for (TermuxTab tab : getWindowTabs(windowId)) updateTerminalClient(tab);
     }
 
-    /** This should be called when {@link TermuxActivity#onServiceConnected} is called to set the
-     * {@link TermuxService#mTermuxTerminalSessionActivityClient} variable and update the {@link TerminalSession}
-     * and {@link TerminalEmulator} clients in case they were passed {@link TermuxTerminalSessionServiceClient}
-     * earlier.
-     *
-     * @param termuxTerminalSessionActivityClient The {@link TermuxTerminalSessionActivityClient} object that fully
-     * implements the {@link TerminalSessionClient} interface.
-     */
-    public synchronized void setTermuxTerminalSessionClient(TermuxTerminalSessionActivityClient termuxTerminalSessionActivityClient) {
-        mTermuxTerminalSessionActivityClient = termuxTerminalSessionActivityClient;
-
-        for (int i = 0; i < mShellManager.mTermuxSessions.size(); i++)
-            mShellManager.mTermuxSessions.get(i).getTerminalSession().updateTerminalSessionClient(mTermuxTerminalSessionActivityClient);
+    void unregisterWindow(String windowId, TermuxActivity activity, boolean finishing) {
+        if (mWindows.get(windowId) != activity) return;
+        mWindows.remove(windowId);
+        for (TermuxTab tab : getWindowTabs(windowId)) updateTerminalClient(tab);
+        if (finishing) returnWindowTabs(windowId);
+        updateNotification();
     }
 
-    /** This should be called when {@link TermuxActivity} has been destroyed and in {@link #onUnbind(Intent)}
-     * so that the {@link TermuxService} and {@link TerminalSession} and {@link TerminalEmulator}
-     * clients do not hold an activity references.
-     */
-    public synchronized void unsetTermuxTerminalSessionClient() {
-        for (int i = 0; i < mShellManager.mTermuxSessions.size(); i++)
-            mShellManager.mTermuxSessions.get(i).getTerminalSession().updateTerminalSessionClient(mTermuxTerminalSessionServiceClient);
-
-        mTermuxTerminalSessionActivityClient = null;
+    private TerminalSessionClient getWindowTerminalClient(String windowId) {
+        TermuxActivity activity = mWindows.get(windowId);
+        return activity == null ? mTermuxTerminalSessionServiceClient : activity.getTermuxTerminalSessionClient();
     }
 
+    private void updateTerminalClient(TermuxTab tab) {
+        if (tab.terminal != null) {
+            tab.terminal.updateTerminalSessionClient(getWindowTerminalClient(tab.windowId));
+        }
+    }
 
+    List<TermuxTab> getWindowTabs(String windowId) {
+        List<TermuxTab> tabs = new ArrayList<>();
+        for (TermuxTab tab : mTabs) {
+            if (tab.windowId.equals(windowId)) tabs.add(tab);
+        }
+        return tabs;
+    }
 
+    TermuxTab findTab(String id) {
+        for (TermuxTab tab : mTabs) {
+            if (tab.id.equals(id)) return tab;
+        }
+        return null;
+    }
 
+    void moveTab(TermuxTab tab, String windowId) {
+        if (!mTabs.contains(tab) || tab.windowId.equals(windowId)) return;
+        tab.windowId = windowId;
+        updateTerminalClient(tab);
+        notifyTabsChanged();
+    }
+
+    private void returnWindowTabs(String windowId) {
+        if (windowId == null || MAIN_WINDOW.equals(windowId) || mWantsToStop) return;
+        for (TermuxTab tab : getWindowTabs(windowId)) moveTab(tab, MAIN_WINDOW);
+    }
+
+    private void notifyTabsChanged() {
+        for (TermuxActivity activity : new ArrayList<>(mWindows.values())) {
+            activity.termuxSessionListNotifyUpdated();
+        }
+    }
+
+    TermuxTab createWaylandDisplay() {
+        int x11Number = -1;
+        if (WaylandDisplay.isXwaylandInstalled()) {
+            File x11Directory = new File(TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH, ".X11-unix");
+            for (int attempt = 0; attempt <= 65535; attempt++) {
+                int candidate = mNextX11Number++ & 65535;
+                if (!new File(x11Directory, "X" + candidate).exists()) {
+                    x11Number = candidate;
+                    break;
+                }
+            }
+        }
+
+        WaylandDisplay display = new WaylandDisplay(this, mNextWaylandNumber++, x11Number, () -> {
+            notifyTabsChanged();
+            updateNotification();
+        });
+        TermuxTab tab = new TermuxTab(display);
+        mTabs.add(tab);
+        mPreferredDisplay = display;
+        display.start();
+        notifyTabsChanged();
+        updateNotification();
+        return tab;
+    }
+
+    void selectWaylandDisplay(WaylandDisplay display) {
+        mPreferredDisplay = display;
+    }
+
+    HashMap<String, String> getWaylandEnvironment() {
+        if (mPreferredDisplay != null && mPreferredDisplay.isReady()) {
+            return mPreferredDisplay.getEnvironment();
+        }
+        for (int i = mTabs.size() - 1; i >= 0; i--) {
+            WaylandDisplay display = mTabs.get(i).display;
+            if (display != null && display.isReady()) return display.getEnvironment();
+        }
+        return null;
+    }
+
+    void closeWaylandDisplay(TermuxTab tab) {
+        if (tab.display == null || !mTabs.remove(tab)) return;
+        if (tab.display == mPreferredDisplay) mPreferredDisplay = null;
+        tab.display.close();
+        notifyTabsChanged();
+        updateNotification();
+    }
+
+    private void closeAllWaylandDisplays() {
+        for (TermuxTab tab : mTabs) {
+            if (tab.display != null) tab.display.close();
+        }
+        mTabs.removeIf(tab -> tab.display != null);
+        mPreferredDisplay = null;
+    }
+
+    private int getWaylandDisplayCount() {
+        int count = 0;
+        for (TermuxTab tab : mTabs) {
+            if (tab.display != null && !tab.display.hasFailed()) count++;
+        }
+        return count;
+    }
 
     private Notification buildNotification() {
         Resources res = getResources();
@@ -793,6 +908,11 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         String notificationText = sessionCount + " session" + (sessionCount == 1 ? "" : "s");
         if (taskCount > 0) {
             notificationText += ", " + taskCount + " task" + (taskCount == 1 ? "" : "s");
+        }
+
+        int displayCount = getWaylandDisplayCount();
+        if (displayCount > 0) {
+            notificationText += ", " + res.getQuantityString(R.plurals.wayland_notification_displays, displayCount, displayCount);
         }
 
         final boolean wakeLockHeld = mWakeLock != null;
@@ -850,7 +970,9 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
     /** Update the shown foreground service notification after making any changes that affect it. */
     private synchronized void updateNotification() {
-        if (mWakeLock == null && mShellManager.mTermuxSessions.isEmpty() && mShellManager.mTermuxTasks.isEmpty()) {
+        if (mWantsToStop) return;
+        if (mWindows.isEmpty() && mWakeLock == null && mShellManager.mTermuxSessions.isEmpty() && mShellManager.mTermuxTasks.isEmpty() &&
+            getWaylandDisplayCount() == 0) {
             // Exit if we are updating after the user disabled all locks with no sessions or tasks running.
             requestStopService();
         } else {
@@ -876,10 +998,6 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
     public synchronized int getTermuxSessionsSize() {
         return mShellManager.mTermuxSessions.size();
-    }
-
-    public synchronized List<TermuxSession> getTermuxSessions() {
-        return mShellManager.mTermuxSessions;
     }
 
     @Nullable

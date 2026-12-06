@@ -1,6 +1,5 @@
 package com.termux.app.terminal;
 
-import android.annotation.SuppressLint;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
@@ -8,8 +7,8 @@ import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.style.StyleSpan;
+import android.util.TypedValue;
 import android.view.LayoutInflater;
-import android.view.MenuItem;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ImageButton;
@@ -17,29 +16,30 @@ import android.widget.PopupMenu;
 import android.widget.TextView;
 
 import androidx.annotation.NonNull;
-import androidx.core.content.ContextCompat;
 import androidx.recyclerview.widget.RecyclerView;
 
 import com.termux.R;
 import com.termux.app.TermuxActivity;
-import com.termux.shared.termux.shell.command.runner.terminal.TermuxSession;
+import com.termux.app.TermuxTab;
 import com.termux.shared.theme.NightMode;
 import com.termux.shared.theme.ThemeUtils;
 import com.termux.terminal.TerminalSession;
 
+import java.util.Collections;
 import java.util.List;
 
 public class TermuxSessionsTabsAdapter extends RecyclerView.Adapter<TermuxSessionsTabsAdapter.TabViewHolder> {
 
-    final TermuxActivity mActivity;
-    final List<TermuxSession> mSessionList;
+    private final TermuxActivity activity;
+    private List<TermuxTab> tabs = Collections.emptyList();
 
-    final StyleSpan boldSpan = new StyleSpan(Typeface.BOLD);
-    final StyleSpan italicSpan = new StyleSpan(Typeface.ITALIC);
+    public TermuxSessionsTabsAdapter(TermuxActivity activity) {
+        this.activity = activity;
+    }
 
-    public TermuxSessionsTabsAdapter(TermuxActivity activity, List<TermuxSession> sessionList) {
-        this.mActivity = activity;
-        this.mSessionList = sessionList;
+    public void setTabs(List<TermuxTab> tabs) {
+        this.tabs = tabs;
+        notifyDataSetChanged();
     }
 
     @NonNull
@@ -49,87 +49,86 @@ public class TermuxSessionsTabsAdapter extends RecyclerView.Adapter<TermuxSessio
         return new TabViewHolder(view);
     }
 
-    @SuppressLint("SetTextI18n")
     @Override
     public void onBindViewHolder(@NonNull TabViewHolder holder, int position) {
-        TermuxSession termuxSession = mSessionList.get(position);
-        TerminalSession session = termuxSession.getTerminalSession();
+        TermuxTab tab = tabs.get(position);
+        TerminalSession terminal = tab.terminal;
+        boolean darkTheme = ThemeUtils.shouldEnableDarkTheme(activity, NightMode.getAppNightMode().getName());
 
-        if (session == null) {
-            holder.titleView.setText("null session");
-            return;
-        }
-
-        boolean shouldEnableDarkTheme = ThemeUtils.shouldEnableDarkTheme(mActivity, NightMode.getAppNightMode().getName());
-
-        boolean isCurrentSession = mActivity.getCurrentSession() == session;
-
-        if (isCurrentSession) {
-            holder.itemView.setBackgroundResource(shouldEnableDarkTheme ? R.drawable.tab_active_background_dark : R.drawable.tab_active_background_light);
+        if (activity.getCurrentTab() == tab) {
+            holder.itemView.setBackgroundResource(darkTheme ? R.drawable.tab_active_background_dark : R.drawable.tab_active_background_light);
         } else {
-            android.util.TypedValue outValue = new android.util.TypedValue();
-            mActivity.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, outValue, true);
-            holder.itemView.setBackgroundResource(outValue.resourceId);
+            TypedValue background = new TypedValue();
+            activity.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, background, true);
+            holder.itemView.setBackgroundResource(background.resourceId);
         }
 
-        String name = session.mSessionName;
-        String sessionTitle = session.getTitle();
+        boolean running = terminal == null ? !tab.display.hasFailed() : terminal.isRunning();
+        boolean failed = terminal == null ? tab.display.hasFailed() : !running && terminal.getExitStatus() != 0;
+        int color = darkTheme ? Color.WHITE : Color.BLACK;
+        holder.titleView.setTextColor(failed ? Color.RED : color);
+        int flags = holder.titleView.getPaintFlags() & ~Paint.STRIKE_THRU_TEXT_FLAG;
+        holder.titleView.setPaintFlags(running ? flags : flags | Paint.STRIKE_THRU_TEXT_FLAG);
 
-        String numberPart = "[" + (position + 1) + "] ";
-        String sessionNamePart = (TextUtils.isEmpty(name) ? "" : name);
-        String sessionTitlePart = (TextUtils.isEmpty(sessionTitle) ? "" : ((sessionNamePart.isEmpty() ? "" : " ") + sessionTitle));
-
-        String fullSessionTitle = numberPart + sessionNamePart + sessionTitlePart;
-        SpannableString fullSessionTitleStyled = new SpannableString(fullSessionTitle);
-        fullSessionTitleStyled.setSpan(boldSpan, 0, numberPart.length() + sessionNamePart.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        fullSessionTitleStyled.setSpan(italicSpan, numberPart.length() + sessionNamePart.length(), fullSessionTitle.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-
-        holder.titleView.setText(fullSessionTitleStyled);
-
-        boolean sessionRunning = session.isRunning();
-        if (sessionRunning) {
-            holder.titleView.setPaintFlags(holder.titleView.getPaintFlags() & ~Paint.STRIKE_THRU_TEXT_FLAG);
+        if (terminal == null) {
+            holder.titleView.setText(tab.display.getTitle());
         } else {
-            holder.titleView.setPaintFlags(holder.titleView.getPaintFlags() | Paint.STRIKE_THRU_TEXT_FLAG);
+            String name = TextUtils.isEmpty(terminal.mSessionName) ? "" : terminal.mSessionName;
+            String title = TextUtils.isEmpty(terminal.getTitle()) ? "" : terminal.getTitle();
+            String heading = "[" + (position + 1) + "] " + name;
+            String fullTitle = title.isEmpty() ? heading : heading + (name.isEmpty() ? "" : " ") + title;
+            SpannableString styledTitle = new SpannableString(fullTitle);
+            styledTitle.setSpan(new StyleSpan(Typeface.BOLD), 0, heading.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            if (heading.length() < fullTitle.length()) {
+                styledTitle.setSpan(new StyleSpan(Typeface.ITALIC), heading.length(), fullTitle.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            holder.titleView.setText(styledTitle);
         }
-        
-        int defaultColor = shouldEnableDarkTheme ? Color.WHITE : Color.BLACK;
-        int color = sessionRunning || session.getExitStatus() == 0 ? defaultColor : Color.RED;
-        holder.titleView.setTextColor(color);
 
-        holder.itemView.setOnClickListener(v -> {
-            mActivity.getTermuxTerminalSessionClient().setCurrentSession(session);
-            notifyDataSetChanged();
-        });
+        holder.itemView.setOnClickListener(v -> activity.selectTab(tab));
+        holder.menuButton.setOnClickListener(v -> showMenu(v, tab));
+    }
 
-        holder.menuButton.setOnClickListener(v -> {
-            PopupMenu popup = new PopupMenu(mActivity, v);
-            popup.getMenu().add(0, 1, 0, "Rename");
-            popup.getMenu().add(0, 2, 0, "Close");
-            popup.setOnMenuItemClickListener(item -> {
-                if (item.getItemId() == 1) {
-                    mActivity.getTermuxTerminalSessionClient().renameSession(session);
-                    return true;
-                } else if (item.getItemId() == 2) {
-                    session.finishIfRunning();
-                    return true;
-                }
-                return false;
+    private void showMenu(View anchor, TermuxTab tab) {
+        PopupMenu menu = new PopupMenu(activity, anchor);
+        if (tab.terminal != null) {
+            menu.getMenu().add(R.string.tab_rename).setOnMenuItemClickListener(item -> {
+                activity.getTermuxTerminalSessionClient().renameSession(tab.terminal);
+                return true;
             });
-            popup.show();
+        } else if (tab.display.isReady()) {
+            menu.getMenu().add(R.string.wayland_open_terminal).setOnMenuItemClickListener(item -> {
+                activity.openTerminalForDisplay(tab.display);
+                return true;
+            });
+            menu.getMenu().add(R.string.wayland_copy_export).setOnMenuItemClickListener(item -> {
+                activity.copyWaylandExport(tab.display);
+                return true;
+            });
+        }
+
+        int move = activity.isDetachedWindow() ? R.string.tab_return_main : R.string.tab_open_separate;
+        menu.getMenu().add(move).setOnMenuItemClickListener(item -> {
+            activity.moveTabToAnotherWindow(tab);
+            return true;
         });
+        menu.getMenu().add(R.string.tab_close).setOnMenuItemClickListener(item -> {
+            activity.closeTab(tab);
+            return true;
+        });
+        menu.show();
     }
 
     @Override
     public int getItemCount() {
-        return mSessionList.size();
+        return tabs.size();
     }
 
     static class TabViewHolder extends RecyclerView.ViewHolder {
-        TextView titleView;
-        ImageButton menuButton;
+        final TextView titleView;
+        final ImageButton menuButton;
 
-        public TabViewHolder(@NonNull View itemView) {
+        TabViewHolder(@NonNull View itemView) {
             super(itemView);
             titleView = itemView.findViewById(R.id.tab_title);
             menuButton = itemView.findViewById(R.id.tab_menu_button);

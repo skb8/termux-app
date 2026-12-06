@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tab_new_terminal">New terminal session</string>
+    <string name="tab_new_wayland">New Wayland display</string>
+    <string name="tab_rename">Rename</string>
+    <string name="tab_close">Close</string>
+    <string name="tab_open_separate">Open in another window</string>
+    <string name="tab_return_main">Move to main window</string>
+    <string name="tab_window_failed">Could not open another Termux window.</string>
+    <string name="wayland_display">Wayland display</string>
+    <string name="wayland_tab_title">Wayland %1$d</string>
+    <string name="wayland_install_server">Install the termux-wayland compositor in $PREFIX/bin, then try again.</string>
+    <string name="wayland_starting">Starting Wayland display…</string>
+    <string name="wayland_connecting">Connecting to Wayland display…</string>
+    <string name="wayland_start_timeout">The Wayland compositor did not start in time.</string>
+    <string name="wayland_start_failed">Could not start the Wayland compositor.</string>
+    <string name="wayland_invalid_startup">The compositor did not report its display sockets.</string>
+    <string name="wayland_server_exited">The Wayland compositor exited (status %1$d).</string>
+    <string name="wayland_connection_failed">Could not connect to the Wayland display.</string>
+    <string name="wayland_reconnect">Reconnect</string>
+    <string name="wayland_open_terminal">New terminal for this display</string>
+    <string name="wayland_copy_export">Copy export command</string>
+    <string name="wayland_export_copied">Display export command copied.</string>
+    <string name="wayland_keyboard">On-screen keyboard</string>
+    <string name="wayland_input_options">Wayland input and display settings</string>
+    <string name="wayland_trackpad">Trackpad mode</string>
+    <string name="wayland_direct_touch">Touch mode</string>
+    <string name="wayland_desktop_scale">Desktop scale</string>
+    <string name="wayland_desktop_scale_value">Desktop scale %1$d%%</string>
+    <plurals name="wayland_notification_displays">
+        <item quantity="one">%d Wayland display</item>
+        <item quantity="other">%d Wayland displays</item>
+    </plurals>
+</resources>

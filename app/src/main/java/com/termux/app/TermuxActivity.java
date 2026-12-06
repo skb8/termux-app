@@ -10,6 +10,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.ServiceConnection;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.view.ContextMenu;
@@ -20,8 +21,11 @@ import android.view.MenuItem;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.ImageButton;
+import android.widget.PopupMenu;
 import android.widget.RelativeLayout;
 import android.widget.Toast;
 
@@ -30,6 +34,8 @@ import com.termux.app.api.file.FileReceiverActivity;
 import com.termux.app.terminal.TermuxActivityRootView;
 import com.termux.app.terminal.TermuxTerminalSessionActivityClient;
 import com.termux.app.terminal.io.TermuxTerminalExtraKeys;
+import com.termux.app.wayland.WaylandDisplay;
+import com.termux.app.wayland.WaylandPanel;
 import com.termux.shared.activities.ReportActivity;
 import com.termux.shared.activity.ActivityUtils;
 import com.termux.shared.activity.media.AppCompatActivityUtils;
@@ -48,10 +54,12 @@ import com.termux.app.terminal.TermuxTerminalViewClient;
 import com.termux.shared.termux.extrakeys.ExtraKeysView;
 import com.termux.shared.termux.interact.TextInputDialogUtils;
 import com.termux.shared.logger.Logger;
+import com.termux.shared.interact.ShareUtils;
 import com.termux.shared.termux.TermuxUtils;
 import com.termux.shared.termux.settings.properties.TermuxAppSharedProperties;
 import com.termux.shared.termux.theme.TermuxThemeUtils;
 import com.termux.shared.theme.NightMode;
+import com.termux.shared.view.KeyboardUtils;
 import com.termux.shared.view.ViewUtils;
 import com.termux.terminal.TerminalSession;
 import com.termux.terminal.TerminalSessionClient;
@@ -62,9 +70,14 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.drawerlayout.widget.DrawerLayout;
+import androidx.recyclerview.widget.RecyclerView;
 import androidx.viewpager.widget.ViewPager;
 
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.UUID;
 
 /**
  * A terminal emulator activity.
@@ -76,7 +89,7 @@ import java.util.Arrays;
  * </ul>
  * about memory leaks.
  */
-public final class TermuxActivity extends AppCompatActivity implements ServiceConnection {
+public class TermuxActivity extends AppCompatActivity implements ServiceConnection {
 
     /**
      * The connection to the {@link TermuxService}. Requested in {@link #onCreate(Bundle)} with a call to
@@ -135,7 +148,11 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     /**
      * The termux sessions list controller.
      */
-    TermuxSessionsTabsAdapter mTermuxSessionListViewController;
+    private TermuxSessionsTabsAdapter mTermuxSessionListViewController;
+    private TermuxTab mCurrentTab;
+    private String mRestoreTabId;
+    private TerminalSession mLastTerminal;
+    private WaylandPanel mWaylandPanel;
 
     /**
      * The {@link TermuxActivity} broadcast receiver for various things like terminal style configuration changes.
@@ -189,6 +206,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     private static final int CONTEXT_MENU_REPORT_ID = 9;
 
     private static final String ARG_TERMINAL_TOOLBAR_TEXT_INPUT = "terminal_toolbar_text_input";
+    private static final String ARG_SELECTED_TAB = "selected_tab";
     private static final String ARG_ACTIVITY_RECREATED = "activity_recreated";
 
     private static final String LOG_TAG = "TermuxActivity";
@@ -198,8 +216,10 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         Logger.logDebug(LOG_TAG, "onCreate");
         mIsOnResumeAfterOnCreate = true;
 
-        if (savedInstanceState != null)
+        if (savedInstanceState != null) {
             mIsActivityRecreated = savedInstanceState.getBoolean(ARG_ACTIVITY_RECREATED, false);
+            mRestoreTabId = savedInstanceState.getString(ARG_SELECTED_TAB);
+        }
 
         // Delete ReportInfo serialized object files from cache older than 14 days
         ReportActivity.deleteReportInfoFilesOlderThanXDays(this, 14, false);
@@ -246,8 +266,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         setSettingsButtonView();
 
-        setNewSessionButtonView();
-
         setToggleKeyboardView();
 
         registerForContextMenu(mTerminalView);
@@ -275,7 +293,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         // Send the {@link TermuxConstants#BROADCAST_TERMUX_OPENED} broadcast to notify apps that Termux
         // app has been opened.
-        TermuxUtils.sendTermuxOpenedBroadcast(this);
+        if (!isDetachedWindow()) TermuxUtils.sendTermuxOpenedBroadcast(this);
     }
 
     @Override
@@ -287,6 +305,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (mIsInvalidState) return;
 
         mIsVisible = true;
+        updateWaylandPanel();
 
         if (mTermuxTerminalSessionActivityClient != null)
             mTermuxTerminalSessionActivityClient.onStart();
@@ -330,6 +349,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (mIsInvalidState) return;
 
         mIsVisible = false;
+        updateWaylandPanel();
 
         if (mTermuxTerminalSessionActivityClient != null)
             mTermuxTerminalSessionActivityClient.onStop();
@@ -353,7 +373,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         if (mTermuxService != null) {
             // Do not leave service and session clients with references to activity.
-            mTermuxService.unsetTermuxTerminalSessionClient();
+            mTermuxService.unregisterWindow(getWindowId(), this, isFinishing());
             mTermuxService = null;
         }
 
@@ -371,6 +391,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         super.onSaveInstanceState(savedInstanceState);
         saveTerminalToolbarTextInput(savedInstanceState);
         savedInstanceState.putBoolean(ARG_ACTIVITY_RECREATED, true);
+        savedInstanceState.putString(ARG_SELECTED_TAB, mCurrentTab == null ? mRestoreTabId : mCurrentTab.id);
     }
 
 
@@ -389,43 +410,54 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         mTermuxService = ((TermuxService.LocalBinder) service).service;
 
         setTermuxSessionsListView();
+        mTermuxService.registerWindow(getWindowId(), this);
+        if (isDetachedWindow()) {
+            termuxSessionListNotifyUpdated();
+            return;
+        }
 
         final Intent intent = getIntent();
         setIntent(null);
+        if (mRestoreTabId == null && intent != null) mRestoreTabId = intent.getStringExtra(ARG_SELECTED_TAB);
+        if (mRestoreTabId == null) mRestoreTabId = mPreferences.getCurrentSession();
+        termuxSessionListNotifyUpdated();
 
-        if (mTermuxService.isTermuxSessionsEmpty()) {
+        boolean shortcut = !mIsActivityRecreated && intent != null && Intent.ACTION_RUN.equals(intent.getAction());
+        boolean needsBootstrap = mTermuxService.isTermuxSessionsEmpty() && mCurrentTab == null;
+        if (needsBootstrap) {
             if (mIsVisible) {
-                TermuxInstaller.setupBootstrapIfNeeded(TermuxActivity.this, () -> {
-                    if (mTermuxService == null) return; // Activity might have been destroyed.
+                TermuxInstaller.setupBootstrapIfNeeded(this, () -> {
+                    if (mTermuxService == null || isFinishing()) return;
                     try {
-                        boolean launchFailsafe = false;
-                        if (intent != null && intent.getExtras() != null) {
-                            launchFailsafe = intent.getExtras().getBoolean(TERMUX_ACTIVITY.EXTRA_FAILSAFE_SESSION, false);
-                        }
-                        mTermuxTerminalSessionActivityClient.addNewSession(launchFailsafe, null);
-                    } catch (WindowManager.BadTokenException e) {
-                        // Activity finished - ignore.
+                        boolean failsafe = intent != null &&
+                            intent.getBooleanExtra(TERMUX_ACTIVITY.EXTRA_FAILSAFE_SESSION, false);
+                        mTermuxTerminalSessionActivityClient.addNewSession(failsafe, null);
+                    } catch (WindowManager.BadTokenException ignored) {
+                        // The activity closed while bootstrap was being installed.
                     }
                 });
             } else {
-                // The service connected while not in foreground - just bail out.
                 finishActivityIfNotFinishing();
             }
-        } else {
-            // If termux was started from launcher "New session" shortcut and activity is recreated,
-            // then the original intent will be re-delivered, resulting in a new session being re-added
-            // each time.
-            if (!mIsActivityRecreated && intent != null && Intent.ACTION_RUN.equals(intent.getAction())) {
-                // Android 7.1 app shortcut from res/xml/shortcuts.xml.
-                boolean isFailSafe = intent.getBooleanExtra(TERMUX_ACTIVITY.EXTRA_FAILSAFE_SESSION, false);
-                mTermuxTerminalSessionActivityClient.addNewSession(isFailSafe, null);
+        } else if (shortcut) {
+            mTermuxTerminalSessionActivityClient.addNewSession(
+                intent.getBooleanExtra(TERMUX_ACTIVITY.EXTRA_FAILSAFE_SESSION, false), null);
+        }
+    }
+
+    @Override
+    public void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (mTermuxService == null) {
+            setIntent(intent);
+        } else if (!isDetachedWindow()) {
+            if (Intent.ACTION_RUN.equals(intent.getAction())) {
+                mTermuxTerminalSessionActivityClient.addNewSession(
+                    intent.getBooleanExtra(TERMUX_ACTIVITY.EXTRA_FAILSAFE_SESSION, false), null);
             } else {
-                mTermuxTerminalSessionActivityClient.setCurrentSession(mTermuxTerminalSessionActivityClient.getCurrentStoredSessionOrLast());
+                selectTab(mTermuxService.findTab(intent.getStringExtra(ARG_SELECTED_TAB)));
             }
         }
-
-        // Update the {@link TerminalSession} and {@link TerminalEmulator} clients.
-        mTermuxService.setTermuxTerminalSessionClient(mTermuxTerminalSessionActivityClient);
     }
 
     @Override
@@ -496,33 +528,196 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             mTermuxTerminalSessionActivityClient.onCreate();
     }
 
+    String getWindowId() {
+        return TermuxService.MAIN_WINDOW;
+    }
+
+    public boolean isDetachedWindow() {
+        return !TermuxService.MAIN_WINDOW.equals(getWindowId());
+    }
+
     private void setTermuxSessionsListView() {
-        androidx.recyclerview.widget.RecyclerView sessionTabsRecyclerView = findViewById(R.id.session_tabs_recycler_view);
-        if (sessionTabsRecyclerView != null) {
-            mTermuxSessionListViewController = new TermuxSessionsTabsAdapter(this, mTermuxService.getTermuxSessions());
-            sessionTabsRecyclerView.setAdapter(mTermuxSessionListViewController);
+        RecyclerView tabs = findViewById(R.id.session_tabs_recycler_view);
+        mTermuxSessionListViewController = new TermuxSessionsTabsAdapter(this);
+        tabs.setAdapter(mTermuxSessionListViewController);
+
+        View add = findViewById(R.id.tab_add_button);
+        if (isDetachedWindow()) {
+            add.setVisibility(View.GONE);
+            return;
         }
-        
-        android.view.View tabAddButton = findViewById(R.id.tab_add_button);
-        if (tabAddButton != null) {
-            tabAddButton.setOnClickListener(v -> {
-                if (mTermuxTerminalSessionActivityClient != null) {
-                    mTermuxTerminalSessionActivityClient.addNewSession(false, null);
-                }
-            });
-            tabAddButton.setOnLongClickListener(v -> {
-                if (mTermuxTerminalSessionActivityClient != null) {
-                    com.termux.shared.termux.interact.TextInputDialogUtils.textInput(this, R.string.title_create_named_session, null,
-                        R.string.action_create_named_session_confirm, text -> mTermuxTerminalSessionActivityClient.addNewSession(false, text),
-                        R.string.action_new_session_failsafe, text -> mTermuxTerminalSessionActivityClient.addNewSession(true, text),
-                        -1, null, null);
-                }
+        add.setOnClickListener(v -> {
+            PopupMenu menu = new PopupMenu(this, v);
+            menu.getMenu().add(R.string.tab_new_terminal).setOnMenuItemClickListener(item -> {
+                mTermuxTerminalSessionActivityClient.addNewSession(false, null);
                 return true;
             });
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                menu.getMenu().add(R.string.tab_new_wayland).setOnMenuItemClickListener(item -> {
+                    openWaylandDisplay();
+                    return true;
+                });
+            }
+            menu.show();
+        });
+        add.setOnLongClickListener(v -> {
+            TextInputDialogUtils.textInput(this, R.string.title_create_named_session, null,
+                R.string.action_create_named_session_confirm, name -> mTermuxTerminalSessionActivityClient.addNewSession(false, name),
+                R.string.action_new_session_failsafe, name -> mTermuxTerminalSessionActivityClient.addNewSession(true, name),
+                -1, null, null);
+            return true;
+        });
+    }
+
+    private void openWaylandDisplay() {
+        if (!WaylandDisplay.isInstalled()) {
+            new AlertDialog.Builder(this).setTitle(R.string.wayland_display)
+                .setMessage(R.string.wayland_install_server).setPositiveButton(android.R.string.ok, null).show();
+            return;
+        }
+        selectTab(mTermuxService.createWaylandDisplay());
+    }
+
+    public List<TermuxTab> getWindowTabs() {
+        return mTermuxService == null ? Collections.emptyList() : mTermuxService.getWindowTabs(getWindowId());
+    }
+
+    public TermuxTab getCurrentTab() {
+        return mCurrentTab;
+    }
+
+    public TerminalSession getLastTerminal() {
+        return mLastTerminal;
+    }
+
+    public void selectTab(TermuxTab tab) {
+        if (tab == null || mTermuxService == null || mTermuxService.findTab(tab.id) != tab || !getWindowId().equals(tab.windowId)) return;
+        if (tab.terminal != null) {
+            mTermuxTerminalSessionActivityClient.setCurrentSession(tab.terminal);
+        } else {
+            mTermuxService.selectWaylandDisplay(tab.display);
+            if (mCurrentTab != tab) {
+                hideInputMethod();
+                KeyboardUtils.clearDisableSoftKeyboardFlags(this);
+                KeyboardUtils.setSoftInputModeAdjustResize(this);
+            }
+            mCurrentTab = tab;
+            mTerminalView.attachSession(null);
+            updateTabContent();
         }
     }
 
+    public boolean selectTerminalTab(TerminalSession session) {
+        if (mTermuxService == null || session == null) return false;
+        TermuxTab tab = mTermuxService.findTab(session.mHandle);
+        if (tab == null || !getWindowId().equals(tab.windowId)) return false;
 
+        boolean fromWayland = isShowingWaylandDisplay();
+        mCurrentTab = tab;
+        mLastTerminal = session;
+        updateTabContent();
+        if (fromWayland) mTermuxTerminalViewClient.setSoftKeyboardState(false, true);
+        return true;
+    }
+
+    private void updateTabContent() {
+        boolean terminal = mCurrentTab != null && mCurrentTab.terminal != null;
+        mTerminalView.setVisibility(terminal ? View.VISIBLE : View.GONE);
+        findViewById(R.id.bottom_toolbar).setVisibility(terminal && mPreferences.shouldShowTerminalToolbar() ? View.VISIBLE : View.GONE);
+        if (terminal && mIsVisible && !isTerminalToolbarTextInputViewSelected()) mTerminalView.requestFocus();
+        updateWaylandPanel();
+        if (mTermuxSessionListViewController != null) mTermuxSessionListViewController.notifyDataSetChanged();
+    }
+
+    public boolean isShowingWaylandDisplay() {
+        return mCurrentTab != null && mCurrentTab.display != null;
+    }
+
+    private void updateWaylandPanel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        WaylandDisplay display = mCurrentTab == null ? null : mCurrentTab.display;
+        if (display != null && mWaylandPanel == null) {
+            FrameLayout content = findViewById(R.id.tab_content);
+            mWaylandPanel = new WaylandPanel(this);
+            content.addView(mWaylandPanel, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+
+        if (mWaylandPanel != null) {
+            mWaylandPanel.setVisibility(display == null ? View.GONE : View.VISIBLE);
+            mWaylandPanel.showDisplay(mIsVisible ? display : null);
+        }
+    }
+
+    private void hideInputMethod() {
+        InputMethodManager keyboard = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        View focused = getCurrentFocus();
+        if (keyboard != null && focused != null) keyboard.hideSoftInputFromWindow(focused.getWindowToken(), 0);
+    }
+
+    public void closeTab(TermuxTab tab) {
+        if (mTermuxService == null || !getWindowId().equals(tab.windowId)) return;
+        if (tab.display != null) {
+            mTermuxService.closeWaylandDisplay(tab);
+        } else if (tab.terminal.isRunning()) {
+            mTermuxService.requestTerminalTabClose(tab);
+        } else {
+            mTermuxTerminalSessionActivityClient.removeFinishedSession(tab.terminal);
+        }
+    }
+
+    public void moveTabToAnotherWindow(TermuxTab tab) {
+        if (mTermuxService == null || !getWindowId().equals(tab.windowId)) return;
+        if (isDetachedWindow()) {
+            Intent main = new Intent(this, TermuxActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(ARG_SELECTED_TAB, tab.id);
+            mTermuxService.moveTab(tab, TermuxService.MAIN_WINDOW);
+            startActivity(main);
+            return;
+        }
+
+        String windowId = UUID.randomUUID().toString();
+        Intent intent = new Intent(this, TermuxDetachedActivity.class)
+            .putExtra(TermuxDetachedActivity.EXTRA_WINDOW_ID, windowId)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) intent.addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT);
+        try {
+            startActivity(intent);
+            mTermuxService.moveTab(tab, windowId);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            showToast(getString(R.string.tab_window_failed), true);
+        }
+    }
+
+    public void openTerminalForDisplay(WaylandDisplay display) {
+        if (!display.isReady() || mTermuxService == null) return;
+        TerminalSession terminal = mTermuxTerminalSessionActivityClient.addNewSession(
+            false, display.getTitle(), display.getEnvironment());
+        if (terminal != null && isDetachedWindow()) {
+            startActivity(new Intent(this, TermuxActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(ARG_SELECTED_TAB, terminal.mHandle));
+        }
+    }
+
+    public HashMap<String, String> getWaylandEnvironment() {
+        return mTermuxService == null ? null : mTermuxService.getWaylandEnvironment();
+    }
+
+    public void copyWaylandExport(WaylandDisplay display) {
+        String command = display.getExportCommand();
+        if (command != null) {
+            ShareUtils.copyTextToClipboard(this, command);
+            showToast(getString(R.string.wayland_export_copied), false);
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && mWaylandPanel != null) {
+            mWaylandPanel.resetInput();
+        }
+    }
 
     private void setTerminalToolbarView(Bundle savedInstanceState) {
         mTermuxTerminalExtraKeys = new TermuxTerminalExtraKeys(this, mTerminalView,
@@ -593,18 +788,18 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         });
     }
 
-    private void setNewSessionButtonView() {
-        // Removed new_session_button reference
-    }
-
     private void setToggleKeyboardView() {
         findViewById(R.id.toggle_keyboard_button).setOnClickListener(v -> {
-            mTermuxTerminalViewClient.onToggleSoftKeyboardRequest();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isShowingWaylandDisplay() && mWaylandPanel != null) {
+                mWaylandPanel.toggleKeyboard();
+            } else {
+                mTermuxTerminalViewClient.onToggleSoftKeyboardRequest();
+            }
             getDrawer().closeDrawers();
         });
 
         findViewById(R.id.toggle_keyboard_button).setOnLongClickListener(v -> {
-            toggleTerminalToolbar();
+            if (getCurrentSession() != null) toggleTerminalToolbar();
             return true;
         });
     }
@@ -626,7 +821,8 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     public void finishActivityIfNotFinishing() {
         // prevent duplicate calls to finish() if called from multiple places
         if (!TermuxActivity.this.isFinishing()) {
-            finish();
+            if (isDetachedWindow()) finishAndRemoveTask();
+            else finish();
         }
     }
 
@@ -871,7 +1067,28 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
 
     public void termuxSessionListNotifyUpdated() {
-        mTermuxSessionListViewController.notifyDataSetChanged();
+        if (mTermuxSessionListViewController == null || isFinishing()) return;
+
+        List<TermuxTab> tabs = getWindowTabs();
+        mTermuxSessionListViewController.setTabs(tabs);
+        if (mCurrentTab != null && tabs.contains(mCurrentTab)) {
+            updateWaylandPanel();
+            return;
+        }
+
+        mTerminalView.attachSession(null);
+        TermuxTab restored = mTermuxService.findTab(mRestoreTabId);
+        mRestoreTabId = null;
+        if (tabs.contains(restored)) {
+            selectTab(restored);
+        } else if (!tabs.isEmpty()) {
+            selectTab(tabs.get(tabs.size() - 1));
+        } else {
+            mCurrentTab = null;
+            mTerminalView.attachSession(null);
+            updateTabContent();
+            if (isDetachedWindow()) finishActivityIfNotFinishing();
+        }
     }
 
     public boolean isVisible() {
