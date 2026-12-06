@@ -75,7 +75,6 @@ import androidx.viewpager.widget.ViewPager;
 
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.List;
 import java.util.UUID;
 
@@ -570,12 +569,15 @@ public class TermuxActivity extends AppCompatActivity implements ServiceConnecti
     }
 
     private void openWaylandDisplay() {
-        if (!WaylandDisplay.isInstalled()) {
+        if (mTermuxService == null) return;
+        if (!WaylandDisplay.isInstalled(this)) {
             new AlertDialog.Builder(this).setTitle(R.string.wayland_display)
-                .setMessage(R.string.wayland_install_server).setPositiveButton(android.R.string.ok, null).show();
+                .setMessage(R.string.wayland_missing_server).setPositiveButton(android.R.string.ok, null).show();
             return;
         }
-        selectTab(mTermuxService.createWaylandDisplay());
+        TermuxTab tab = mTermuxService.createWaylandDisplay();
+        if (tab == null) showToast(getString(R.string.wayland_no_display_number), true);
+        else selectTab(tab);
     }
 
     public List<TermuxTab> getWindowTabs() {
@@ -699,8 +701,8 @@ public class TermuxActivity extends AppCompatActivity implements ServiceConnecti
         }
     }
 
-    public HashMap<String, String> getWaylandEnvironment() {
-        return mTermuxService == null ? null : mTermuxService.getWaylandEnvironment();
+    public WaylandDisplay getDefaultWaylandDisplay() {
+        return mTermuxService == null ? null : mTermuxService.getDefaultWaylandDisplay();
     }
 
     public void copyWaylandExport(WaylandDisplay display) {
@@ -813,6 +815,8 @@ public class TermuxActivity extends AppCompatActivity implements ServiceConnecti
     public void onBackPressed() {
         if (getDrawer().isDrawerOpen(Gravity.LEFT)) {
             getDrawer().closeDrawers();
+        } else if (isShowingWaylandDisplay() && mTermuxService != null) {
+            closeTab(mCurrentTab);
         } else {
             finishActivityIfNotFinishing();
         }

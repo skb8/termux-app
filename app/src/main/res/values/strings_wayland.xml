@@ -8,8 +8,11 @@
     <string name="tab_return_main">Move to main window</string>
     <string name="tab_window_failed">Could not open another Termux window.</string>
     <string name="wayland_display">Wayland display</string>
-    <string name="wayland_tab_title">Wayland %1$d</string>
-    <string name="wayland_install_server">Install the termux-wayland compositor in $PREFIX/bin, then try again.</string>
+    <string name="wayland_tab_title">Wayland %1$s</string>
+    <string name="wayland_missing_server">This APK is missing the Wayland compositor for this device.</string>
+    <string name="wayland_no_display_number">No free Wayland display number.</string>
+    <string name="wayland_terminal_waiting">Opening the terminal when the display is ready…</string>
+    <string name="wayland_terminal_no_display">The display closed or failed to start. Opened a terminal without its display variables.</string>
     <string name="wayland_starting">Starting Wayland display…</string>
     <string name="wayland_connecting">Connecting to Wayland display…</string>
     <string name="wayland_start_timeout">The Wayland compositor did not start in time.</string>

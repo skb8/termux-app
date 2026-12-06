@@ -50,8 +50,10 @@ import com.termux.terminal.TerminalSessionClient;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * A service holding a list of {@link TermuxSession} in {@link TermuxShellManager#mTermuxSessions} and background {@link AppShell}
@@ -82,8 +84,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     private final Map<String, TermuxActivity> mWindows = new HashMap<>();
     private final List<TermuxTab> mTabs = new ArrayList<>();
     private WaylandDisplay mPreferredDisplay;
-    private int mNextWaylandNumber = 1;
-    private int mNextX11Number;
+    private final Set<Integer> mWaylandDisplayNumbers = new HashSet<>();
 
     /** The basic implementation of the {@link TerminalSessionClient} interface to be used by {@link TerminalSession}
      * that does not hold activity references and only a service reference.
@@ -208,7 +209,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
     public void onTaskRemoved(Intent rootIntent) {
         if (rootIntent != null && rootIntent.getComponent() != null &&
             TermuxDetachedActivity.class.getName().equals(rootIntent.getComponent().getClassName())) {
-            returnWindowTabs(rootIntent.getStringExtra(TermuxDetachedActivity.EXTRA_WINDOW_ID));
+            closeDetachedWindow(rootIntent.getStringExtra(TermuxDetachedActivity.EXTRA_WINDOW_ID));
         }
         super.onTaskRemoved(rootIntent);
     }
@@ -781,7 +782,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         if (mWindows.get(windowId) != activity) return;
         mWindows.remove(windowId);
         for (TermuxTab tab : getWindowTabs(windowId)) updateTerminalClient(tab);
-        if (finishing) returnWindowTabs(windowId);
+        if (finishing) closeDetachedWindow(windowId);
         updateNotification();
     }
 
@@ -818,9 +819,12 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         notifyTabsChanged();
     }
 
-    private void returnWindowTabs(String windowId) {
+    private void closeDetachedWindow(String windowId) {
         if (windowId == null || MAIN_WINDOW.equals(windowId) || mWantsToStop) return;
-        for (TermuxTab tab : getWindowTabs(windowId)) moveTab(tab, MAIN_WINDOW);
+        for (TermuxTab tab : getWindowTabs(windowId)) {
+            if (tab.display != null) closeWaylandDisplay(tab);
+            else moveTab(tab, MAIN_WINDOW);
+        }
     }
 
     private void notifyTabsChanged() {
@@ -829,23 +833,16 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         }
     }
 
+    @Nullable
     TermuxTab createWaylandDisplay() {
-        int x11Number = -1;
-        if (WaylandDisplay.isXwaylandInstalled()) {
-            File x11Directory = new File(TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH, ".X11-unix");
-            for (int attempt = 0; attempt <= 65535; attempt++) {
-                int candidate = mNextX11Number++ & 65535;
-                if (!new File(x11Directory, "X" + candidate).exists()) {
-                    x11Number = candidate;
-                    break;
-                }
-            }
-        }
+        boolean xwayland = WaylandDisplay.isXwaylandInstalled();
+        int number = reserveWaylandDisplayNumber(xwayland);
+        if (number < 0) return null;
 
-        WaylandDisplay display = new WaylandDisplay(this, mNextWaylandNumber++, x11Number, () -> {
+        WaylandDisplay display = new WaylandDisplay(this, number, xwayland, () -> {
             notifyTabsChanged();
             updateNotification();
-        });
+        }, () -> releaseWaylandDisplayNumber(number));
         TermuxTab tab = new TermuxTab(display);
         mTabs.add(tab);
         mPreferredDisplay = display;
@@ -855,17 +852,35 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         return tab;
     }
 
+    private int reserveWaylandDisplayNumber(boolean xwayland) {
+        File x11Directory = new File(TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH, ".X11-unix");
+        for (int number = 0; number <= 65535; number++) {
+            if (!mWaylandDisplayNumbers.contains(number) &&
+                (!xwayland || !new File(x11Directory, "X" + number).exists())) {
+                mWaylandDisplayNumbers.add(number);
+                return number;
+            }
+        }
+        return -1;
+    }
+
+    private void releaseWaylandDisplayNumber(int number) {
+        for (TermuxTab tab : mTabs) {
+            if (tab.display != null && tab.display.getNumber() == number) return;
+        }
+        mWaylandDisplayNumbers.remove(number);
+    }
+
     void selectWaylandDisplay(WaylandDisplay display) {
         mPreferredDisplay = display;
     }
 
-    HashMap<String, String> getWaylandEnvironment() {
-        if (mPreferredDisplay != null && mPreferredDisplay.isReady()) {
-            return mPreferredDisplay.getEnvironment();
-        }
+    @Nullable
+    WaylandDisplay getDefaultWaylandDisplay() {
+        if (mPreferredDisplay != null) return mPreferredDisplay;
         for (int i = mTabs.size() - 1; i >= 0; i--) {
             WaylandDisplay display = mTabs.get(i).display;
-            if (display != null && display.isReady()) return display.getEnvironment();
+            if (display != null && !display.hasFailed()) return display;
         }
         return null;
     }
@@ -874,6 +889,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         if (tab.display == null || !mTabs.remove(tab)) return;
         if (tab.display == mPreferredDisplay) mPreferredDisplay = null;
         tab.display.close();
+        if (tab.display.hasStopped()) releaseWaylandDisplayNumber(tab.display.getNumber());
         notifyTabsChanged();
         updateNotification();
     }

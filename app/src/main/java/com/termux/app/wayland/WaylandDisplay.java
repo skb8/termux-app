@@ -16,7 +16,9 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -26,34 +28,38 @@ public final class WaylandDisplay {
     private static final String X11_PREFIX = "DISPLAY=";
     private static final String PROOF_PREFIX = "Server proof: ";
     private static final String CODE_PREFIX = "Connection code: ";
-    private static final File SERVER = new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "termux-wayland");
 
     private final String id = UUID.randomUUID().toString();
     private final File runtime = new File(TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH, "tw-" + id);
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Context context;
     private final Runnable changed;
+    private final Runnable stopped;
+    private final List<Runnable> startupCallbacks = new ArrayList<>();
     private final int number;
     private final String requestedX11;
+    private final String expectedSocket;
     private final Runnable startupTimeout = this::onStartupTimeout;
 
     private Process process;
     private volatile boolean closed;
+    private boolean processStopped;
     private Bridge.Endpoint endpoint;
     private String proof;
-    private String socketName;
     private String x11Display;
     private String failure;
 
-    public WaylandDisplay(Context context, int number, int x11Number, Runnable changed) {
+    public WaylandDisplay(Context context, int number, boolean xwayland, Runnable changed, Runnable stopped) {
         this.context = context.getApplicationContext();
         this.number = number;
-        this.requestedX11 = x11Number >= 0 ? ":" + x11Number : null;
+        this.requestedX11 = xwayland ? ":" + number : null;
+        this.expectedSocket = "wayland-" + number;
         this.changed = changed;
+        this.stopped = stopped;
     }
 
-    public static boolean isInstalled() {
-        return SERVER.canExecute();
+    public static boolean isInstalled(Context context) {
+        return BundledWayland.executable(context).canExecute();
     }
 
     public static boolean isXwaylandInstalled() {
@@ -64,12 +70,35 @@ public final class WaylandDisplay {
         return id;
     }
 
+    public int getNumber() {
+        return number;
+    }
+
+    public boolean hasStopped() {
+        return processStopped;
+    }
+
     public String getTitle() {
-        return context.getString(R.string.wayland_tab_title, number);
+        return requestedX11 == null ? expectedSocket : context.getString(R.string.wayland_tab_title, requestedX11);
     }
 
     public boolean isReady() {
         return endpoint != null;
+    }
+
+    public boolean isStarting() {
+        return !closed && !isReady() && !hasFailed();
+    }
+
+    public void whenStarted(Runnable callback) {
+        if (isStarting()) startupCallbacks.add(callback);
+        else callback.run();
+    }
+
+    private void notifyStartupComplete() {
+        List<Runnable> callbacks = new ArrayList<>(startupCallbacks);
+        startupCallbacks.clear();
+        for (Runnable callback : callbacks) callback.run();
     }
 
     public boolean hasFailed() {
@@ -89,7 +118,7 @@ public final class WaylandDisplay {
 
         HashMap<String, String> environment = new HashMap<>();
         environment.put("XDG_RUNTIME_DIR", runtime.getAbsolutePath());
-        environment.put("WAYLAND_DISPLAY", socketName);
+        environment.put("WAYLAND_DISPLAY", expectedSocket);
         if (x11Display != null) environment.put("DISPLAY", x11Display);
         return environment;
     }
@@ -97,7 +126,7 @@ public final class WaylandDisplay {
     public String getExportCommand() {
         if (!isReady()) return null;
 
-        String command = "export XDG_RUNTIME_DIR='" + runtime.getAbsolutePath() + "' WAYLAND_DISPLAY='" + socketName + "'";
+        String command = "export XDG_RUNTIME_DIR='" + runtime.getAbsolutePath() + "' WAYLAND_DISPLAY='" + expectedSocket + "'";
         return x11Display == null ? command : command + " DISPLAY='" + x11Display + "'";
     }
 
@@ -106,20 +135,25 @@ public final class WaylandDisplay {
         new Thread(this::run, "Termux Wayland " + number).start();
     }
 
-    public synchronized void close() {
-        closed = true;
+    public void close() {
+        Process running;
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+            running = process;
+        }
         endpoint = null;
         main.removeCallbacks(startupTimeout);
-        Process running = process;
         if (running != null) {
             new Thread(() -> stopProcess(running), "Stop Termux Wayland " + number).start();
         }
+        notifyStartupComplete();
     }
 
     private void onStartupTimeout() {
         if (isReady() || closed) return;
-        close();
         failure = context.getString(R.string.wayland_start_timeout);
+        close();
         changed.run();
     }
 
@@ -128,16 +162,25 @@ public final class WaylandDisplay {
         String lastOutput = null;
         try {
             if (closed) return;
+            File keymaps = BundledWayland.prepareKeymaps(context);
+            if (closed) return;
             Os.mkdir(runtime.getAbsolutePath(), 0700);
             runtimeCreated = true;
 
+            File executable = BundledWayland.executable(context);
+            String serverPath = executable.getAbsolutePath();
             ProcessBuilder builder = requestedX11 == null ?
-                new ProcessBuilder(SERVER.getAbsolutePath()) : new ProcessBuilder(SERVER.getAbsolutePath(), requestedX11);
+                new ProcessBuilder(serverPath) : new ProcessBuilder(serverPath, requestedX11);
             builder.directory(new File(TermuxConstants.TERMUX_HOME_DIR_PATH));
             builder.redirectErrorStream(true);
             builder.environment().putAll(new TermuxShellEnvironment().getEnvironment(context, false));
             builder.environment().put("XDG_RUNTIME_DIR", runtime.getAbsolutePath());
             builder.environment().put("TERMUX_WAYLAND_EMBEDDED", "1");
+            builder.environment().put("TERMUX_WAYLAND_SOCKET", expectedSocket);
+            builder.environment().put("XKB_CONFIG_ROOT", keymaps.getAbsolutePath());
+            String libraryPath = builder.environment().get("LD_LIBRARY_PATH");
+            builder.environment().put("LD_LIBRARY_PATH", executable.getParent() +
+                (libraryPath == null || libraryPath.isEmpty() ? "" : ":" + libraryPath));
             builder.environment().remove("WAYLAND_SOCKET");
             builder.environment().remove("WAYLAND_DISPLAY");
             builder.environment().remove("DISPLAY");
@@ -156,8 +199,7 @@ public final class WaylandDisplay {
                 String line;
                 while ((line = output.readLine()) != null) {
                     if (line.startsWith(WAYLAND_PREFIX)) {
-                        String value = line.substring(WAYLAND_PREFIX.length());
-                        if (value.matches("wayland-[0-9]+")) waylandSocket = value;
+                        waylandSocket = line.substring(WAYLAND_PREFIX.length());
                     } else if (line.startsWith(X11_PREFIX)) {
                         String value = line.substring(X11_PREFIX.length());
                         if (value.equals(requestedX11)) readyX11 = value;
@@ -166,20 +208,20 @@ public final class WaylandDisplay {
                         if (value.matches("[0-9a-f]{32}")) serverProof = value;
                     } else if (line.startsWith(CODE_PREFIX)) {
                         Bridge.Endpoint ready = Bridge.Endpoint.parse(line.substring(CODE_PREFIX.length()));
-                        if (waylandSocket == null || (requestedX11 != null && readyX11 == null)) {
+                        if (!expectedSocket.equals(waylandSocket) || serverProof == null ||
+                            (requestedX11 != null && readyX11 == null)) {
                             throw new IOException(context.getString(R.string.wayland_invalid_startup));
                         }
-                        String socket = waylandSocket;
                         String display = readyX11;
                         String readyProof = serverProof;
                         main.post(() -> {
                             if (closed) return;
                             main.removeCallbacks(startupTimeout);
-                            socketName = socket;
                             x11Display = display;
                             proof = readyProof;
                             endpoint = ready;
                             changed.run();
+                            notifyStartupComplete();
                         });
                     } else if (!line.trim().isEmpty()) {
                         lastOutput = line.substring(0, Math.min(line.length(), 400));
@@ -202,14 +244,33 @@ public final class WaylandDisplay {
             }
             if (running != null) stopProcess(running);
             if (runtimeCreated) cleanRuntime();
+            main.post(() -> {
+                processStopped = true;
+                stopped.run();
+            });
         }
     }
 
     private static void stopProcess(Process running) {
-        running.destroy();
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         try {
-            if (!running.waitFor(3, TimeUnit.SECONDS)) running.destroyForcibly();
+            // The embedded compositor exits on stdin EOF and reaps Xwayland before returning.
+            running.getOutputStream().close();
+        } catch (IOException ignored) {
+            // The pipe may already be closed if the process exited on its own.
+        }
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            running.destroy();
+            return;
+        }
+
+        try {
+            if (running.waitFor(2, TimeUnit.SECONDS)) return;
+            running.destroy();
+            if (!running.waitFor(2, TimeUnit.SECONDS)) {
+                running.destroyForcibly();
+                running.waitFor();
+            }
         } catch (InterruptedException e) {
             running.destroyForcibly();
             Thread.currentThread().interrupt();
@@ -223,6 +284,7 @@ public final class WaylandDisplay {
             endpoint = null;
             failure = detail == null ? message : message + "\n" + detail;
             changed.run();
+            notifyStartupComplete();
         });
     }
 

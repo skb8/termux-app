@@ -48,6 +48,12 @@ The core [Termux](https://github.com/termux/termux-app) app comes with the follo
 
 
 
+## Wayland tabs in this fork
+
+GitHub Actions builds package the compositor and XKB data in the Termux APK. On Android 8.0 and newer, use **+ → New Wayland display**. For X11 applications, install the `xwayland` Termux package before starting the display.
+
+For a local APK build, check out the [Termux Wayland source](https://github.com/skb8/termux-wayland) at the revision in [`.github/wayland-server.rev`](.github/wayland-server.rev). Run its `scripts/build-android-server.py` with the project's NDK and write the bundle to this checkout's `app/build/generated/wayland-server` before assembling the APK.
+
 ## Installation
 
 Latest version is `v0.118.3`.

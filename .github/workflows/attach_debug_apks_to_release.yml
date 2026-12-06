@@ -6,7 +6,11 @@ on:
       - published
 
 jobs:
+  wayland-server:
+    uses: ./.github/workflows/build_wayland_server.yml
+
   attach-apks:
+    needs: wayland-server
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -20,6 +24,12 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ env.GITHUB_REF }}
+
+      - name: Fetch the bundled Wayland server
+        uses: actions/download-artifact@v7
+        with:
+          name: wayland-server
+          path: app/build/generated/wayland-server
 
       - name: Build and attach APKs to release
         shell: bash {0}

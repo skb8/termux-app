@@ -25,6 +25,7 @@ import com.termux.shared.termux.terminal.TermuxTerminalSessionClientBase;
 import com.termux.shared.termux.TermuxConstants;
 import com.termux.app.TermuxService;
 import com.termux.app.TermuxTab;
+import com.termux.app.wayland.WaylandDisplay;
 import com.termux.shared.termux.settings.properties.TermuxPropertyConstants;
 import com.termux.shared.termux.terminal.io.BellHandler;
 import com.termux.shared.logger.Logger;
@@ -351,7 +352,21 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
     }
 
     public void addNewSession(boolean isFailSafe, String sessionName) {
-        addNewSession(isFailSafe, sessionName, isFailSafe ? null : mActivity.getWaylandEnvironment());
+        WaylandDisplay display = isFailSafe ? null : mActivity.getDefaultWaylandDisplay();
+        if (display == null) {
+            addNewSession(isFailSafe, sessionName, null);
+            return;
+        }
+
+        if (display.isStarting()) mActivity.showToast(mActivity.getString(R.string.wayland_terminal_waiting), false);
+        display.whenStarted(() -> {
+            if (mActivity.isFinishing() || mActivity.isDestroyed() || mActivity.getTermuxService() == null ||
+                mActivity.getTermuxService().wantsToStop()) return;
+
+            HashMap<String, String> environment = display.getEnvironment();
+            if (environment == null) mActivity.showToast(mActivity.getString(R.string.wayland_terminal_no_display), true);
+            addNewSession(false, sessionName, environment);
+        });
     }
 
     public TerminalSession addNewSession(boolean isFailSafe, String sessionName, HashMap<String, String> environment) {

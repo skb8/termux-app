@@ -1,0 +1,44 @@
+name: Build the bundled Wayland server
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - name: Read server and NDK revisions
+        id: versions
+        run: |
+          echo "server=$(cat .github/wayland-server.rev)" >> "$GITHUB_OUTPUT"
+          echo "ndk=$(sed -n 's/^ndkVersion=//p' gradle.properties)" >> "$GITHUB_OUTPUT"
+      - name: Check out Termux Wayland
+        uses: actions/checkout@v6
+        with:
+          repository: skb8/termux-wayland
+          ref: ${{ steps.versions.outputs.server }}
+          path: build/wayland-source
+          persist-credentials: false
+      - name: Install build tools
+        env:
+          NDK_VERSION: ${{ steps.versions.outputs.ndk }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwayland-dev wayland-protocols patchelf
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
+      - name: Build the server for all Android ABIs
+        env:
+          NDK_VERSION: ${{ steps.versions.outputs.ndk }}
+        run: |
+          python3 build/wayland-source/scripts/build-android-server.py \
+            --ndk "$ANDROID_HOME/ndk/$NDK_VERSION" --output build/wayland-server
+      - uses: actions/upload-artifact@v6
+        with:
+          name: wayland-server
+          path: build/wayland-server/
+          if-no-files-found: error

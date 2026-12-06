@@ -122,6 +122,13 @@ android {
         }
     }
 
+    sourceSets {
+        main {
+            jniLibs.srcDir layout.buildDirectory.dir("generated/wayland-server/jniLibs")
+            assets.srcDir layout.buildDirectory.dir("generated/wayland-server/assets")
+        }
+    }
+
     packagingOptions {
         jniLibs {
             useLegacyPackaging true
